@@ -9,12 +9,13 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from vidaa import APPS, AsyncVidaaTV
 from vidaa.wol import wake_tv
+from .power import PowerState, PowerStateError
 from .const import DOMAIN, SCAN_INTERVAL, STATE_FAKE_SLEEP, CONF_MAC, CONF_HOST, CONF_DEVICE_ID
 
 _LOGGER = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hass: HomeAssistant,
         tv: AsyncVidaaTV,
         entry: ConfigEntry,
+        power: PowerState,
     ) -> None:
         """Initialize the coordinator."""
         scan_interval = entry.options.get("scan_interval", SCAN_INTERVAL)
@@ -39,6 +41,8 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(seconds=scan_interval),
             config_entry=entry,
         )
+        self.power = power
+        self._missed_states = 0
         self.tv = tv
         self.entry = entry
         self._available = True
@@ -121,8 +125,8 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         start = time.monotonic()
 
         try:
-            if not self.tv.is_connected:
-                _LOGGER.debug("TV disconnected, attempting reconnect")
+            if not self.tv.is_connected or self._missed_states >= 2:
+                _LOGGER.debug("Reconnecting after disconnect or missing state broadcasts")
                 try:
                     await self.tv.async_disconnect()
                 except Exception:
@@ -132,21 +136,20 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._available = False
                     raise UpdateFailed("Failed to connect to TV")
 
-            self._available = True
-
             # Update device info on first successful connection
             await self._async_update_device_info()
 
-            # Get current state
-            state = await self.tv.async_get_state(timeout=3)
-
-            # Determine power state
-            is_on = True
-            if state:
-                if state.get("statetype") == STATE_FAKE_SLEEP:
-                    is_on = False
-            else:
-                is_on = False
+            state = await self.power.read(self.tv)
+            if state is None:
+                self._missed_states += 1
+                if self._missed_states == 1 and self._available and self.data:
+                    _LOGGER.debug("Missed one state broadcast; retaining last observation")
+                    return self.data
+                raise UpdateFailed("No fresh TV state broadcast")
+            self._missed_states = 0
+            self._available = True
+            self._auth_failures = 0
+            is_on = state["statetype"] != STATE_FAKE_SLEEP
 
             # Get volume (only if TV is on)
             volume = None
@@ -197,23 +200,26 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ) from err
             raise UpdateFailed(f"Error communicating with TV: {err}") from err
 
-    async def async_turn_on(self) -> None:
-        """Turn TV on using WoL and power command."""
-        # Use MAC directly from config entry
-        mac = self.entry.data.get(CONF_MAC)
-        if mac:
-            host = self.entry.data.get(CONF_HOST, "")
-            subnet = host.rsplit(".", 1)[0] if "." in host else None
-            _LOGGER.debug("Sending WoL to %s", mac)
-            await self.hass.async_add_executor_job(wake_tv, mac, subnet)
+    async def _async_wake(self) -> None:
+        host = self.entry.data.get(CONF_HOST, "")
+        subnet = host.rsplit(".", 1)[0] if "." in host else None
+        sent = await self.hass.async_add_executor_job(wake_tv, self.entry.data[CONF_MAC], subnet)
+        if not sent:
+            raise PowerStateError("Could not send Wake-on-LAN packet")
 
-        await self.tv.async_power_on()
+    async def _async_set_power(self, turn_on: bool) -> None:
+        wake = self._async_wake if self.entry.data.get(CONF_MAC) else None
+        try:
+            await self.power.set_power(self.tv, turn_on=turn_on, wake=wake)
+        except PowerStateError as err:
+            raise HomeAssistantError(str(err)) from err
         await self.async_request_refresh()
+
+    async def async_turn_on(self) -> None:
+        await self._async_set_power(True)
 
     async def async_turn_off(self) -> None:
-        """Turn TV off."""
-        await self.tv.async_power_off()
-        await self.async_request_refresh()
+        await self._async_set_power(False)
 
     async def async_volume_up(self) -> None:
         """Increase volume."""
