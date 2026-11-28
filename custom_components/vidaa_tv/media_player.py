@@ -78,10 +78,10 @@ class VidaaTVMediaPlayer(VidaaTVEntity, MediaPlayerEntity):
         return True
 
     @property
-    def state(self) -> MediaPlayerState:
+    def state(self) -> MediaPlayerState | None:
         """Return the state of the TV."""
         if not self.coordinator.data or not self.coordinator.available:
-            return MediaPlayerState.OFF
+            return None
 
         if self.coordinator.data.get("is_on"):
             return MediaPlayerState.ON
