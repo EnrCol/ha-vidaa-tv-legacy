@@ -9,6 +9,7 @@ from custom_components.vidaa_tv import coordinator as coordinator_module
 from custom_components.vidaa_tv.coordinator import VidaaTVDataUpdateCoordinator
 
 STANDBY = {"statetype": "fake_sleep_0"}
+WAKING = {"statetype": "fake_sleep_1"}
 YOUTUBE = {"statetype": "app", "name": "youtube"}
 HDMI1 = {"statetype": "sourceswitch", "sourcename": "HDMI1", "displayname": "HDMI1"}
 
@@ -151,4 +152,24 @@ class PowerStateTests(IsolatedAsyncioTestCase):
         self.tv_says(STANDBY)
         self.tv.on_power = lambda: self.tv_says(YOUTUBE)
         await self.coordinator.async_turn_on()
+        self.assertEqual(self.tv.keys, ["KEY_POWER"])
+
+    async def test_transition_state_is_not_an_answer(self):
+        """29/11 21:07: light standby, unknown state, TV answers fake_sleep_1 then HDMI1."""
+        answers = iter([[WAKING, HDMI1], [STANDBY]])
+
+        def press():
+            for payload in next(answers):
+                self.tv_says(payload)
+
+        self.tv.on_power = press
+        with patch.object(coordinator_module.asyncio, "sleep", AsyncMock()):
+            await self.coordinator.async_turn_off()
+        self.assertEqual(self.tv.keys, ["KEY_POWER", "KEY_POWER"])
+        self.assertEqual(self.coordinator._live_state, STANDBY)
+
+    async def test_only_transition_state_stops_after_one_key(self):
+        self.tv.on_power = lambda: self.tv_says(WAKING)
+        with patch.object(coordinator_module, "POWER_CONFIRM_TIMEOUT", 0.3):
+            await self.coordinator.async_turn_off()
         self.assertEqual(self.tv.keys, ["KEY_POWER"])

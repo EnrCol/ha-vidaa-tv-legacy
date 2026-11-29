@@ -24,6 +24,18 @@ _LOGGER = logging.getLogger(__name__)
 
 # Seconds to wait for the TV to announce its new state after KEY_POWER.
 POWER_CONFIRM_TIMEOUT = 10
+# Broadcasts that settle the power state. Others, such as fake_sleep_1 seen
+# while the TV leaves standby, are transitions.
+ACTIVE_STATES = {"app", "sourceswitch", "livetv", "remote_launcher", "remote_setting"}
+
+
+def _power_of(state: dict[str, Any] | None) -> bool | None:
+    statetype = state.get("statetype") if state else None
+    if statetype == STATE_FAKE_SLEEP:
+        return False
+    if statetype in ACTIVE_STATES:
+        return True
+    return None
 
 
 class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -244,11 +256,14 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._live_state = payload
             self._live_count += 1
 
-    async def _async_wait_broadcast(self, count: int) -> dict[str, Any] | None:
+    async def _async_wait_power(self, count: int) -> bool | None:
+        """Wait for a live broadcast that settles the power state."""
         deadline = time.monotonic() + POWER_CONFIRM_TIMEOUT
         while time.monotonic() < deadline:
             if self._live_count != count:
-                return self._live_state
+                power = _power_of(self._live_state)
+                if power is not None:
+                    return power
             await asyncio.sleep(0.2)
         return None
 
@@ -264,23 +279,25 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Unreachable means deep standby: nothing to switch off.
             return
 
-        known = self._live_state
-        if known is not None and (known.get("statetype") != STATE_FAKE_SLEEP) == turn_on:
+        known = _power_of(self._live_state)
+        if known == turn_on:
             return
 
         # An unknown state may be either one. KEY_POWER is a toggle, so watch
         # the TV's answer and press once more if it moved the wrong way.
-        for _ in range(1 if known is not None else 2):
+        for attempt in range(1 if known is not None else 2):
+            if attempt:
+                await asyncio.sleep(1)  # let the TV finish waking
             count = self._live_count
             if not await self.tv.async_send_key("KEY_POWER"):
                 raise HomeAssistantError("Could not send the TV power key")
-            new = await self._async_wait_broadcast(count)
-            if new is None:
+            power = await self._async_wait_power(count)
+            if power is None:
                 _LOGGER.warning("TV did not confirm the power change")
                 break
-            if (new.get("statetype") != STATE_FAKE_SLEEP) == turn_on:
+            if power == turn_on:
                 break
-            _LOGGER.debug("TV answered %s; pressing power again", new.get("statetype"))
+            _LOGGER.debug("TV went %s; pressing power again", "on" if power else "off")
 
         await self.async_request_refresh()
 
