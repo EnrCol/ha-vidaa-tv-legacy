@@ -42,7 +42,6 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             config_entry=entry,
         )
         self.power = power
-        self._missed_states = 0
         self.tv = tv
         self.entry = entry
         self._available = True
@@ -125,12 +124,13 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         start = time.monotonic()
 
         try:
-            if not self.tv.is_connected or self._missed_states >= 2:
-                _LOGGER.debug("Reconnecting after disconnect or missing state broadcasts")
+            if not self.tv.is_connected:
+                _LOGGER.debug("Power unknown: MQTT disconnected; reconnecting")
                 try:
                     await self.tv.async_disconnect()
                 except Exception:
                     pass
+                self.power.clear_session()
                 connected = await self.tv.async_connect(timeout=5)
                 if not connected:
                     self._available = False
@@ -141,12 +141,7 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             state = await self.power.read(self.tv)
             if state is None:
-                self._missed_states += 1
-                if self._missed_states == 1 and self._available and self.data:
-                    _LOGGER.debug("Missed one state broadcast; retaining last observation")
-                    return self.data
-                raise UpdateFailed("No fresh TV state broadcast")
-            self._missed_states = 0
+                raise UpdateFailed("No TV state broadcast observed on the current connection")
             self._available = True
             self._auth_failures = 0
             is_on = state["statetype"] != STATE_FAKE_SLEEP
