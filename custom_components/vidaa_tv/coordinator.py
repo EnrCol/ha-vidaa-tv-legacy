@@ -53,6 +53,18 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return if TV is available."""
         return self._available
 
+    def apply_standby(self):
+        """Publish standby on the HA loop as soon as the TV announces it."""
+        if self.power.in_standby():
+            self._available = True
+            self.async_set_updated_data(self._standby_data())
+
+    @staticmethod
+    def _standby_data():
+        return {"is_on": False, "state": {"statetype": STATE_FAKE_SLEEP},
+                "statetype": STATE_FAKE_SLEEP, "volume": None, "is_muted": False,
+                "source": None, "app": None}
+
     async def _async_update_device_info(self) -> None:
         """Fetch and update device info in the device registry."""
         if self._device_info_fetched:
@@ -155,6 +167,9 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     is_muted = self.tv.is_muted
                 except Exception as err:
                     _LOGGER.debug("get_volume failed: %s", err)
+
+            if is_on and self.power.in_standby():
+                return self._standby_data()
 
             # Extract current app or source
             statetype = state.get("statetype") if state else None

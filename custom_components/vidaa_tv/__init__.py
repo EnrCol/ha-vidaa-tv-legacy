@@ -76,7 +76,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: VidaaTVConfigEntry) -> b
     # Create the async TV client (certs are bundled in vidaa-control library)
     power = PowerState()
     tv = AsyncVidaaTV(
-        on_state_change=power.on_state_change,
         host=host,
         port=port,
         mac_address=mac,
@@ -92,6 +91,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: VidaaTVConfigEntry) -> b
     # Home Assistant should still create the entities and let the coordinator
     # reconnect later when the TV becomes reachable.
     coordinator = VidaaTVDataUpdateCoordinator(hass, tv, entry, power)
+    await hass.async_add_executor_job(
+        power.attach, tv, lambda: hass.loop.call_soon_threadsafe(coordinator.apply_standby)
+    )
     coordinator.async_set_updated_data(
         {
             "is_on": None,

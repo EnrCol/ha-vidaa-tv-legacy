@@ -89,3 +89,64 @@ class PowerTests(IsolatedAsyncioTestCase):
         self.tv.is_connected = True
         self.tv.async_get_state.side_effect = None
         self.assertIsNone(await self.power.read(self.tv))
+
+    async def test_quiet_hdmi_replay_then_duplicate_command(self):
+        hdmi = {"statetype": "sourceswitch", "displayname": "HDMI1"}
+        self.power.on_state_change(hdmi)
+        self.power._mqtt = Mock()
+        self.power._mqtt.subscribe.side_effect = lambda topic: self.power.on_state_change(
+            hdmi, retained=True
+        )
+        await self.power.set_power(self.tv, turn_on=False)
+        with self.assertRaises(PowerStateError):
+            await self.power.set_power(self.tv, turn_on=False)
+        self.tv.async_send_key.assert_awaited_once_with("KEY_POWER")
+
+    async def test_standby_supersedes_replayed_hdmi(self):
+        hdmi = {"statetype": "sourceswitch", "displayname": "HDMI1"}
+        self.power._standby_listener = Mock()
+        self.power.on_state_change(hdmi)
+        self.power.on_state_change({"statetype": "fake_sleep_0"})
+        self.power.on_state_change({"statetype": "fake_sleep_0"})
+        self.power.on_state_change(hdmi, retained=True)
+        self.assertTrue(self.power.in_standby())
+        self.power._standby_listener.assert_called_once()
+        with self.assertRaises(PowerStateError):
+            await self.power.set_power(self.tv, turn_on=False)
+        self.tv.async_send_key.assert_not_awaited()
+
+    async def test_reconnect_during_check_invalidates_reply(self):
+        def reconnect(timeout):
+            self.power.clear_session()
+            self.power.on_state_change({"statetype": "app"})
+        self.tv.async_get_state.side_effect = reconnect
+        with self.assertRaises(PowerStateError):
+            await self.power.set_power(self.tv, turn_on=False)
+        self.tv.async_send_key.assert_not_awaited()
+
+    async def test_unknown_type_cannot_authorize_off(self):
+        self.broadcast("unexpected")
+        with self.assertRaises(PowerStateError):
+            await self.power.set_power(self.tv, turn_on=False)
+        self.tv.async_send_key.assert_not_awaited()
+
+    async def test_paired_transport_routes_replay_and_disconnect(self):
+        from vidaa.topics import TOPIC_STATE_RESPONSE
+
+        client = object.__new__(VidaaTV)
+        client.on_state_change = None
+        client._client = Mock()
+        client._client.on_disconnect = client._on_disconnect
+        notify = Mock()
+        self.power.attach(Mock(_ensure_client=Mock(return_value=client)), notify)
+        topic, receive = client._client.message_callback_add.call_args.args
+        self.assertEqual(topic, TOPIC_STATE_RESPONSE)
+        message = SimpleNamespace(topic=topic, retain=False,
+                                  payload=b'{"statetype":"fake_sleep_0"}')
+        receive(client._client, None, message)
+        notify.assert_called_once()
+        self.assertEqual(client._state, {"statetype": "fake_sleep_0"})
+        self.assertTrue(self.power.in_standby())
+        client._client.on_disconnect(client._client, None, 1)
+        self.assertFalse(client._connected)
+        self.assertFalse(self.power.in_standby())
