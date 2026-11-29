@@ -62,9 +62,8 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._available = True
         self._device_info_fetched = False
         self._auth_failures = 0
-        # Last state the TV broadcast live on the current connection. Retained
-        # replays and the library cache can predate a deep standby, so neither
-        # is trusted for power.
+        # Last state the TV broadcast on the current connection. The library
+        # cache would survive reconnects and can predate a deep standby.
         self._live_state: dict[str, Any] | None = None
         self._live_count = 0
 
@@ -163,11 +162,6 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Legacy TVs leave the network in standby, so a reachable TV
             # without a live broadcast in this session is treated as on.
             is_on = state is None or state.get("statetype") != STATE_FAKE_SLEEP
-            if state is None:
-                # For app/source display only: a retained or cached state.
-                cached = self.tv._client._state
-                if cached and cached.get("statetype") != STATE_FAKE_SLEEP:
-                    state = cached
 
             # Get volume (only if TV is on)
             volume = None
@@ -244,20 +238,19 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return True
 
     def _on_state_broadcast(self, mqtt_client, userdata, message) -> None:
-        """Record live state broadcasts (runs in the MQTT thread)."""
+        """Record state broadcasts (runs in the MQTT thread)."""
         self.tv._client._on_message(mqtt_client, userdata, message)
-        if message.retain:
-            return
         try:
             payload = json.loads(message.payload)
         except (ValueError, UnicodeError):
             return
         if isinstance(payload, dict) and payload.get("statetype"):
+            _LOGGER.debug("TV broadcast %s (retain=%s)", payload["statetype"], message.retain)
             self._live_state = payload
             self._live_count += 1
 
     async def _async_wait_power(self, count: int) -> bool | None:
-        """Wait for a live broadcast that settles the power state."""
+        """Wait for a broadcast that settles the power state."""
         deadline = time.monotonic() + POWER_CONFIRM_TIMEOUT
         while time.monotonic() < deadline:
             if self._live_count != count:

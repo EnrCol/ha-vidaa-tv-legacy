@@ -90,17 +90,12 @@ class PowerStateTests(IsolatedAsyncioTestCase):
         self.assertTrue(data["is_on"])
         self.assertIsNone(self.tv.library._state)
 
-    async def test_retained_standby_is_not_live(self):
-        self.tv_says(STANDBY, retain=True)
-        self.assertIsNone(self.coordinator._live_state)
-        self.assertTrue((await self.coordinator._async_update_data())["is_on"])
-
-    async def test_retained_active_state_feeds_display_only(self):
+    async def test_retained_broadcast_counts_in_this_session(self):
+        """29/11 21:14: the TV flagged a live HDMI1 broadcast as retained."""
         self.tv_says(HDMI1, retain=True)
         data = await self.coordinator._async_update_data()
         self.assertTrue(data["is_on"])
         self.assertEqual(data["source"], "HDMI1")
-        self.assertIsNone(self.coordinator._live_state)
 
     async def test_disconnect_clears_live_state(self):
         self.tv_says(YOUTUBE)
