@@ -138,7 +138,7 @@ class PowerStateTests(IsolatedAsyncioTestCase):
         await self.coordinator.async_turn_off()
         self.assertEqual(self.tv.keys, [])
 
-    async def test_no_confirmation_stops_after_one_key(self):
+    async def test_unknown_state_without_answer_stops_after_one_key(self):
         with patch.object(coordinator_module, "POWER_CONFIRM_TIMEOUT", 0.3):
             await self.coordinator.async_turn_off()
         self.assertEqual(self.tv.keys, ["KEY_POWER"])
@@ -158,10 +158,32 @@ class PowerStateTests(IsolatedAsyncioTestCase):
                 self.tv_says(payload)
 
         self.tv.on_power = press
-        with patch.object(coordinator_module.asyncio, "sleep", AsyncMock()):
+        with patch.object(coordinator_module, "POWER_SETTLE_DELAY", 0):
             await self.coordinator.async_turn_off()
         self.assertEqual(self.tv.keys, ["KEY_POWER", "KEY_POWER"])
         self.assertEqual(self.coordinator._live_state, STANDBY)
+
+    async def test_key_ignored_while_waking_is_retried(self):
+        """29/11 21:21: the corrective key, sent while the TV was waking, was ignored."""
+        answers = iter([[WAKING, HDMI1], [], [STANDBY]])
+
+        def press():
+            for payload in next(answers):
+                self.tv_says(payload)
+
+        self.tv.on_power = press
+        with patch.object(coordinator_module, "POWER_SETTLE_DELAY", 0), \
+                patch.object(coordinator_module, "POWER_CONFIRM_TIMEOUT", 0.3):
+            await self.coordinator.async_turn_off()
+        self.assertEqual(self.tv.keys, ["KEY_POWER"] * 3)
+        self.assertEqual(self.coordinator._live_state, STANDBY)
+
+    async def test_presses_are_capped(self):
+        self.tv_says(HDMI1)
+        with patch.object(coordinator_module, "POWER_SETTLE_DELAY", 0), \
+                patch.object(coordinator_module, "POWER_CONFIRM_TIMEOUT", 0.2):
+            await self.coordinator.async_turn_off()
+        self.assertEqual(self.tv.keys, ["KEY_POWER"] * 3)
 
     async def test_only_transition_state_stops_after_one_key(self):
         self.tv.on_power = lambda: self.tv_says(WAKING)

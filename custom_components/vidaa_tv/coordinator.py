@@ -24,6 +24,9 @@ _LOGGER = logging.getLogger(__name__)
 
 # Seconds to wait for the TV to announce its new state after KEY_POWER.
 POWER_CONFIRM_TIMEOUT = 10
+# A TV that has just woken ignores KEY_POWER for a few seconds.
+POWER_SETTLE_DELAY = 5
+POWER_MAX_PRESSES = 3
 # Broadcasts that settle the power state. Others, such as fake_sleep_1 seen
 # while the TV leaves standby, are transitions.
 ACTIVE_STATES = {"app", "sourceswitch", "livetv", "remote_launcher", "remote_setting"}
@@ -277,20 +280,30 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
 
         # An unknown state may be either one. KEY_POWER is a toggle, so watch
-        # the TV's answer and press once more if it moved the wrong way.
-        for attempt in range(1 if known is not None else 2):
-            if attempt:
-                await asyncio.sleep(1)  # let the TV finish waking
+        # the TV's answer: press again if it moved the wrong way from an
+        # unknown state, or if it ignored a key while still in the opposite one.
+        for press in range(POWER_MAX_PRESSES):
+            if press:
+                await asyncio.sleep(POWER_SETTLE_DELAY)
             count = self._live_count
             if not await self.tv.async_send_key("KEY_POWER"):
                 raise HomeAssistantError("Could not send the TV power key")
             power = await self._async_wait_power(count)
-            if power is None:
-                _LOGGER.warning("TV did not confirm the power change")
-                break
             if power == turn_on:
                 break
+            if power is None:
+                if known is None:
+                    _LOGGER.warning("TV did not confirm the power change")
+                    break
+                _LOGGER.debug("TV ignored the power key; retrying")
+                continue
+            if known is not None:
+                _LOGGER.warning("TV went %s after the power key", "on" if power else "off")
+                break
+            known = power
             _LOGGER.debug("TV went %s; pressing power again", "on" if power else "off")
+        else:
+            _LOGGER.warning("TV did not reach the requested power state")
 
         await self.async_request_refresh()
 
