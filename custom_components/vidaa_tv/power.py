@@ -24,6 +24,7 @@ class PowerState:
         self._broadcast_lock = Lock()
         self._mqtt = None
         self._standby_listener = None
+        self._live_observed = False
         self._session = 0
         self._pending_off = False
         self._latest = None
@@ -62,7 +63,9 @@ class PowerState:
             if retained and previous is not None and previous != payload:
                 return
             self._latest = payload.copy()
-            self._received_at = time.monotonic()
+            if not retained:
+                self._live_observed = True
+            self._received_at = time.monotonic() if self._live_observed else None
             standby = payload["statetype"] == STATE_FAKE_SLEEP
             if standby:
                 self._pending_off = False
@@ -77,6 +80,7 @@ class PowerState:
         """Discard observations when the transport disconnects."""
         with self._broadcast_lock:
             self._session += 1
+            self._live_observed = False
             self._latest = None
             self._received_at = None
             self._pending_off = False
@@ -104,11 +108,13 @@ class PowerState:
         if state is None:
             _LOGGER.debug("Power unknown: no state broadcast in this session")
             return None
+        if state["statetype"] == "authentication":
+            raise PowerStateError("TV authentication required")
+        if received is None:
+            return None if require_new else state
         age = time.monotonic() - received
         _LOGGER.debug("TV state type=%s, age=%.2fs, received during request=%s",
                       state["statetype"], age, received >= started)
-        if state["statetype"] == "authentication":
-            raise PowerStateError("TV authentication required")
         if require_new and received < started:
             return None
         return state

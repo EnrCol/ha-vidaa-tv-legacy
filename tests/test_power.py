@@ -150,3 +150,16 @@ class PowerTests(IsolatedAsyncioTestCase):
         client._client.on_disconnect(client._client, None, 1)
         self.assertFalse(client._connected)
         self.assertFalse(self.power.in_standby())
+
+    async def test_replayed_only_after_reconnect_cannot_authorize_key(self):
+        state = {"statetype": "sourceswitch", "displayname": "HDMI1"}
+        self.power.on_state_change(state)
+        self.power.clear_session()
+        self.power.on_state_change(state, retained=True)
+        self.power._mqtt = Mock()
+        self.power._mqtt.subscribe.side_effect = lambda topic: self.power.on_state_change(
+            state, retained=True
+        )
+        with self.assertRaises(PowerStateError):
+            await self.power.set_power(self.tv, turn_on=False)
+        self.tv.async_send_key.assert_not_awaited()
