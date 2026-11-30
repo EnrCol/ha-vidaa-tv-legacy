@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
 from datetime import timedelta
@@ -14,11 +16,29 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from vidaa import APPS, AsyncVidaaTV
+from vidaa.topics import TOPIC_STATE_RESPONSE
 from vidaa.wol import wake_tv
-from .power import PowerState, PowerStateError
 from .const import DOMAIN, SCAN_INTERVAL, STATE_FAKE_SLEEP, CONF_MAC, CONF_HOST, CONF_DEVICE_ID
 
 _LOGGER = logging.getLogger(__name__)
+
+# Seconds to wait for the TV to announce its new state after KEY_POWER.
+POWER_CONFIRM_TIMEOUT = 10
+# A TV that has just woken ignores KEY_POWER for a few seconds.
+POWER_SETTLE_DELAY = 5
+POWER_MAX_PRESSES = 3
+# Broadcasts that settle the power state. Others, such as fake_sleep_1 seen
+# while the TV leaves standby, are transitions.
+ACTIVE_STATES = {"app", "sourceswitch", "livetv", "remote_launcher", "remote_setting"}
+
+
+def _power_of(state: dict[str, Any] | None) -> bool | None:
+    statetype = state.get("statetype") if state else None
+    if statetype == STATE_FAKE_SLEEP:
+        return False
+    if statetype in ACTIVE_STATES:
+        return True
+    return None
 
 
 class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -29,7 +49,6 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         hass: HomeAssistant,
         tv: AsyncVidaaTV,
         entry: ConfigEntry,
-        power: PowerState,
     ) -> None:
         """Initialize the coordinator."""
         scan_interval = entry.options.get("scan_interval", SCAN_INTERVAL)
@@ -41,13 +60,15 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(seconds=scan_interval),
             config_entry=entry,
         )
-        self.power = power
-        self._missed_states = 0
         self.tv = tv
         self.entry = entry
         self._available = True
         self._device_info_fetched = False
         self._auth_failures = 0
+        # Last state the TV broadcast on the current connection. The library
+        # cache would survive reconnects and can predate a deep standby.
+        self._live_state: dict[str, Any] | None = None
+        self._live_count = 0
 
     @property
     def available(self) -> bool:
@@ -125,31 +146,25 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         start = time.monotonic()
 
         try:
-            if not self.tv.is_connected or self._missed_states >= 2:
-                _LOGGER.debug("Reconnecting after disconnect or missing state broadcasts")
-                try:
-                    await self.tv.async_disconnect()
-                except Exception:
-                    pass
-                connected = await self.tv.async_connect(timeout=5)
-                if not connected:
+            if not self.tv.is_connected:
+                _LOGGER.debug("TV disconnected, attempting reconnect")
+                if not await self.async_connect_tv():
                     self._available = False
                     raise UpdateFailed("Failed to connect to TV")
+
+            self._available = True
 
             # Update device info on first successful connection
             await self._async_update_device_info()
 
-            state = await self.power.read(self.tv)
-            if state is None:
-                self._missed_states += 1
-                if self._missed_states == 1 and self._available and self.data:
-                    _LOGGER.debug("Missed one state broadcast; retaining last observation")
-                    return self.data
-                raise UpdateFailed("No fresh TV state broadcast")
-            self._missed_states = 0
-            self._available = True
-            self._auth_failures = 0
-            is_on = state["statetype"] != STATE_FAKE_SLEEP
+            # Ask the TV to broadcast its state; the answer is recorded by
+            # _on_state_broadcast. HDMI inputs on legacy firmware stay silent.
+            await self.tv.async_get_state(timeout=3)
+            state = self._live_state
+
+            # Legacy TVs leave the network in standby, so a reachable TV
+            # without a live broadcast in this session is treated as on.
+            is_on = state is None or state.get("statetype") != STATE_FAKE_SLEEP
 
             # Get volume (only if TV is on)
             volume = None
@@ -200,25 +215,104 @@ class VidaaTVDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     ) from err
             raise UpdateFailed(f"Error communicating with TV: {err}") from err
 
-    async def _async_wake(self) -> None:
-        host = self.entry.data.get(CONF_HOST, "")
-        subnet = host.rsplit(".", 1)[0] if "." in host else None
-        sent = await self.hass.async_add_executor_job(wake_tv, self.entry.data[CONF_MAC], subnet)
-        if not sent:
-            raise PowerStateError("Could not send Wake-on-LAN packet")
+    async def async_connect_tv(self) -> bool:
+        """Open a new MQTT session, discarding state from the previous one."""
+        try:
+            await self.tv.async_disconnect()
+        except Exception:
+            pass
+        self._live_state = None
+        client = self.tv._client
+        if client is not None:
+            # vidaa-control keeps the last broadcast across reconnects.
+            client._state = None
+        if not await self.tv.async_connect(timeout=5):
+            return False
+        mqtt = self.tv._client._client
+        mqtt.message_callback_add(TOPIC_STATE_RESPONSE, self._on_state_broadcast)
+        library_disconnect = self.tv._client._on_disconnect
+
+        def on_disconnect(*args):
+            # paho may reconnect by itself; the TV may have changed meanwhile.
+            self._live_state = None
+            library_disconnect(*args)
+
+        mqtt.on_disconnect = on_disconnect
+        return True
+
+    def _on_state_broadcast(self, mqtt_client, userdata, message) -> None:
+        """Record state broadcasts (runs in the MQTT thread)."""
+        self.tv._client._on_message(mqtt_client, userdata, message)
+        try:
+            payload = json.loads(message.payload)
+        except (ValueError, UnicodeError):
+            return
+        if isinstance(payload, dict) and payload.get("statetype"):
+            _LOGGER.debug("TV broadcast %s (retain=%s)", payload["statetype"], message.retain)
+            self._live_state = payload
+            self._live_count += 1
+
+    async def _async_wait_power(self, count: int) -> bool | None:
+        """Wait for a broadcast that settles the power state."""
+        deadline = time.monotonic() + POWER_CONFIRM_TIMEOUT
+        while time.monotonic() < deadline:
+            if self._live_count != count:
+                power = _power_of(self._live_state)
+                if power is not None:
+                    return power
+            await asyncio.sleep(0.2)
+        return None
 
     async def _async_set_power(self, turn_on: bool) -> None:
-        wake = self._async_wake if self.entry.data.get(CONF_MAC) else None
-        try:
-            await self.power.set_power(self.tv, turn_on=turn_on, wake=wake)
-        except PowerStateError as err:
-            raise HomeAssistantError(str(err)) from err
+        """Toggle KEY_POWER until the TV confirms the requested state."""
+        if not self.tv.is_connected:
+            mac = self.entry.data.get(CONF_MAC)
+            if turn_on and mac:
+                host = self.entry.data.get(CONF_HOST, "")
+                subnet = host.rsplit(".", 1)[0] if "." in host else None
+                _LOGGER.debug("Sending WoL to %s", mac)
+                await self.hass.async_add_executor_job(wake_tv, mac, subnet)
+            # Unreachable means deep standby: nothing to switch off.
+            return
+
+        known = _power_of(self._live_state)
+        if known == turn_on:
+            return
+
+        # An unknown state may be either one. KEY_POWER is a toggle, so watch
+        # the TV's answer: press again if it moved the wrong way from an
+        # unknown state, or if it ignored a key while still in the opposite one.
+        for press in range(POWER_MAX_PRESSES):
+            if press:
+                await asyncio.sleep(POWER_SETTLE_DELAY)
+            count = self._live_count
+            if not await self.tv.async_send_key("KEY_POWER"):
+                raise HomeAssistantError("Could not send the TV power key")
+            power = await self._async_wait_power(count)
+            if power == turn_on:
+                break
+            if power is None:
+                if known is None:
+                    _LOGGER.warning("TV did not confirm the power change")
+                    break
+                _LOGGER.debug("TV ignored the power key; retrying")
+                continue
+            if known is not None:
+                _LOGGER.warning("TV went %s after the power key", "on" if power else "off")
+                break
+            known = power
+            _LOGGER.debug("TV went %s; pressing power again", "on" if power else "off")
+        else:
+            _LOGGER.warning("TV did not reach the requested power state")
+
         await self.async_request_refresh()
 
     async def async_turn_on(self) -> None:
+        """Turn the TV on."""
         await self._async_set_power(True)
 
     async def async_turn_off(self) -> None:
+        """Turn the TV off."""
         await self._async_set_power(False)
 
     async def async_volume_up(self) -> None:

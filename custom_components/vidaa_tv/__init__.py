@@ -29,7 +29,6 @@ from .const import (
     ATTR_KEY,
     ATTR_APP,
 )
-from .power import PowerState
 from .coordinator import VidaaTVDataUpdateCoordinator
 
 from vidaa.keys import ALL_KEYS
@@ -74,9 +73,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: VidaaTVConfigEntry) -> b
     storage = TokenStorage(config_dir / ".vidaa_tv_tokens.json")
 
     # Create the async TV client (certs are bundled in vidaa-control library)
-    power = PowerState()
     tv = AsyncVidaaTV(
-        on_state_change=power.on_state_change,
         host=host,
         port=port,
         mac_address=mac,
@@ -91,10 +88,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: VidaaTVConfigEntry) -> b
     # Legacy Hisense TVs often close the remote-control port while powered off.
     # Home Assistant should still create the entities and let the coordinator
     # reconnect later when the TV becomes reachable.
-    coordinator = VidaaTVDataUpdateCoordinator(hass, tv, entry, power)
+    coordinator = VidaaTVDataUpdateCoordinator(hass, tv, entry)
     coordinator.async_set_updated_data(
         {
-            "is_on": None,
+            "is_on": False,
             "state": None,
             "statetype": None,
             "volume": None,
@@ -106,13 +103,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: VidaaTVConfigEntry) -> b
     coordinator._available = False
 
     try:
-        connected = await tv.async_connect(timeout=5)
+        connected = await coordinator.async_connect_tv()
         if connected:
             await coordinator.async_refresh()
         else:
-            _LOGGER.debug("TV is not reachable during setup; power state unknown")
+            _LOGGER.debug("TV is not reachable during setup; continuing as off")
     except Exception as err:
-        _LOGGER.debug("TV is not reachable during setup; power state unknown: %s", err)
+        _LOGGER.debug("TV is not reachable during setup; continuing as off: %s", err)
 
     # Store runtime data
     entry.runtime_data = VidaaTVRuntimeData(coordinator=coordinator, tv=tv)
